@@ -54,7 +54,8 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         CREATE TABLE IF NOT EXISTS workers (
             worker_id      TEXT PRIMARY KEY,
             last_heartbeat REAL NOT NULL,
-            started_at     REAL NOT NULL
+            started_at     REAL NOT NULL,
+            epoch          TEXT NOT NULL DEFAULT ''  -- 当前进程纪元令牌，同名重启即轮换
         );
 
         CREATE TABLE IF NOT EXISTS counters (
@@ -70,6 +71,14 @@ def _init_schema(conn: sqlite3.Connection) -> None:
         """
     )
     conn.commit()
+    # 旧库平滑迁移：workers.epoch 是“进程纪元”令牌，每次同名注册轮换，
+    # 用于拦截旧进程迟到的心跳/领单/完工请求（交接栅栏）。
+    worker_cols = {r["name"] for r in conn.execute("PRAGMA table_info(workers)")}
+    if "epoch" not in worker_cols:
+        conn.execute(
+            "ALTER TABLE workers ADD COLUMN epoch TEXT NOT NULL DEFAULT ''"
+        )
+        conn.commit()
 
 
 def reset_for_tests(db_path: str) -> None:
@@ -84,23 +93,62 @@ def reset_for_tests(db_path: str) -> None:
 
 # ---------------------------------------------------------------- 心跳与回收
 
-def register_worker(worker_id: str) -> None:
+def register_worker(worker_id: str) -> dict:
+    """新进程启动注册：轮换纪元令牌，并立即完成同名交接。
+
+    值班员可能在心跳超时前就用原名强停重启：此时旧 worker 行的心跳仍然
+    新鲜，``_reap_dead_workers`` 不会回收它，而旧进程已领未发布的任务仍
+    占着该 worker 的唯一在途位，部分唯一索引会让新进程的每次认领都冲突
+    失败，新单永远排队。因此注册这一动作本身就是一次交接：
+
+    1. 为该 worker_id 签发全新 ``epoch``（旧纪元的迟到请求随后被 web 层
+       栅栏拒绝）；
+    2. 把该 worker 名下所有 ``COMPRESSING`` 任务（即上一任进程已领但尚未
+       发布的任务，部分唯一索引保证至多一个）立即标为 ``INTERRUPTED``，
+       与注册在同一事务内提交，在途数随即从下一次快照/metrics 中扣除；
+    3. 返回新 epoch 与被交接回收的任务 id，供 web 层清理半成品文件。
+    """
     now = time.time()
+    epoch = uuid.uuid4().hex
     with _lock, get_conn() as conn:
         conn.execute(
             """
-            INSERT INTO workers(worker_id, last_heartbeat, started_at)
-            VALUES (?, ?, ?)
+            INSERT INTO workers(worker_id, last_heartbeat, started_at, epoch)
+            VALUES (?, ?, ?, ?)
             ON CONFLICT(worker_id) DO UPDATE
               SET last_heartbeat = excluded.last_heartbeat,
-                  started_at = excluded.started_at
+                  started_at = excluded.started_at,
+                  epoch = excluded.epoch
             """,
-            (worker_id, now, now),
+            (worker_id, now, now, epoch),
         )
+        handed_over = [
+            r["id"]
+            for r in conn.execute(
+                "SELECT id FROM tasks WHERE worker_id = ? AND status = 'COMPRESSING'",
+                (worker_id,),
+            )
+        ]
+        if handed_over:
+            conn.executemany(
+                "UPDATE tasks SET status = 'INTERRUPTED', updated_at = ?"
+                " WHERE id = ? AND status = 'COMPRESSING'",
+                [(now, tid) for tid in handed_over],
+            )
         conn.commit()
+    return {"epoch": epoch, "reaped": handed_over}
 
 
-def heartbeat(worker_id: str) -> None:
+def get_worker_epoch(worker_id: str) -> str | None:
+    """返回 worker 当前纪元令牌；未注册过返回 None。"""
+    with _lock, get_conn() as conn:
+        row = conn.execute(
+            "SELECT epoch FROM workers WHERE worker_id = ?", (worker_id,)
+        ).fetchone()
+        return row["epoch"] if row is not None else None
+
+
+def heartbeat(worker_id: str, epoch: str | None = None) -> None:
     now = time.time()
     with _lock, get_conn() as conn:
         cur = conn.execute(
@@ -108,11 +156,12 @@ def heartbeat(worker_id: str) -> None:
             (now, worker_id),
         )
         if cur.rowcount == 0:
-            # 与 register 并发或数据库被重置过：幂等插入，冲突即忽略
+            # 与 register 并发或数据库被重置过：幂等插入，冲突即忽略；
+            # 带上客户端纪元，避免补建行与栅栏令牌不一致。
             conn.execute(
-                "INSERT OR IGNORE INTO workers(worker_id, last_heartbeat, started_at)"
-                " VALUES (?, ?, ?)",
-                (worker_id, now, now),
+                "INSERT OR IGNORE INTO workers(worker_id, last_heartbeat, started_at, epoch)"
+                " VALUES (?, ?, ?, ?)",
+                (worker_id, now, now, epoch or ""),
             )
         conn.commit()
 
@@ -303,6 +352,7 @@ def snapshot() -> dict:
                     "alive": alive,
                     "last_heartbeat": r["last_heartbeat"],
                     "heartbeat_age": round(now - r["last_heartbeat"], 1),
+                    "epoch": r["epoch"],
                     "inflight_task": dict(t) if t else None,
                 }
             )

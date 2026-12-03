@@ -19,6 +19,7 @@ services:
     # 由值班员显式 start，才能真实演示“强停/重启”语义。
 
   archiver-1:
+    build: .
     image: log-archiver:latest
     command: ["python", "-m", "app.worker"]
     environment:
@@ -32,6 +33,7 @@ services:
     restart: "no"
 
   archiver-2:
+    build: .
     image: log-archiver:latest
     command: ["python", "-m", "app.worker"]
     environment:

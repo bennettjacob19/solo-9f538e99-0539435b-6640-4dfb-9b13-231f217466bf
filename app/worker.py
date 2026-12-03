@@ -30,13 +30,20 @@ CHUNK_PAUSE = float(os.environ.get("CHUNK_PAUSE", "0.05"))
 
 _shutdown = threading.Event()
 
+# 本次进程的交接纪元：注册成功后由 web 签发，之后每个请求都带在
+# X-Worker-Epoch 头里；同名重启后旧进程的纪元立即失效，其迟到请求
+# 会被 web 以 409 拒绝。
+_epoch = ""
+
 
 def _request(method: str, path: str, payload: dict | None = None,
-             timeout: float = 10) -> tuple[int, dict]:
+             timeout: float = 10, epoch: str | None = None) -> tuple[int, dict]:
     data = json.dumps(payload).encode() if payload is not None else None
+    headers = {"Content-Type": "application/json"}
+    if epoch:
+        headers["X-Worker-Epoch"] = epoch
     req = urllib.request.Request(
-        WEB_URL + path, data=data, method=method,
-        headers={"Content-Type": "application/json"},
+        WEB_URL + path, data=data, method=method, headers=headers,
     )
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
@@ -53,7 +60,7 @@ def _request(method: str, path: str, payload: dict | None = None,
 def _heartbeat_loop() -> None:
     while not _shutdown.wait(HEARTBEAT_INTERVAL):
         try:
-            _request("POST", f"/api/workers/{WORKER_ID}/heartbeat")
+            _request("POST", f"/api/workers/{WORKER_ID}/heartbeat", epoch=_epoch)
         except Exception as exc:  # web 短暂不可用不应杀死 worker
             print(f"[{WORKER_ID}] heartbeat failed: {exc}", flush=True)
 
@@ -61,6 +68,37 @@ def _heartbeat_loop() -> None:
 def _artifact_name(task: dict) -> str:
     base = os.path.basename(task["source_file"])
     return f"{task['id']}_{base}.gz"
+
+
+def report_finish(task_id: str, artifact: str) -> bool:
+    """上报完工；对连接失败 / 5xx 做有限退避重试。
+
+    web 重启窗口内完工上报可能连不上；成品已原子落盘，重试不会产生
+    重复计数（web 端发布是条件 UPDATE + 幂等）。409 表示任务已被交接
+    回收或状态冲突，属于确定性结果，不再重试。
+    """
+    attempt = 0
+    while not _shutdown.is_set():
+        attempt += 1
+        try:
+            code, body = _request(
+                "POST", f"/api/tasks/{task_id}/finish",
+                {"worker_id": WORKER_ID, "artifact": artifact, "epoch": _epoch},
+                epoch=_epoch,
+            )
+        except Exception as exc:  # 连接被拒 / 超时等
+            code, body = 0, {"error": str(exc)}
+        if code == 200:
+            return True
+        if code in (400, 404, 409):
+            print(f"[{WORKER_ID}] finish rejected {code}: {body}", flush=True)
+            return False
+        print(f"[{WORKER_ID}] finish attempt {attempt} failed {code}: {body}",
+              flush=True)
+        if attempt >= 8:
+            return False
+        _shutdown.wait(min(2.0, 0.5 * attempt))
+    return False
 
 
 def compress(task: dict) -> str:
@@ -87,29 +125,45 @@ def compress(task: dict) -> str:
 
 
 def run() -> int:
+    global _epoch
     signal.signal(signal.SIGTERM, lambda *_: _shutdown.set())
     signal.signal(signal.SIGINT, lambda *_: _shutdown.set())
 
-    # 等待 web 就绪并注册
+    # 等待 web 就绪并注册；注册成功后拿到本进程专属纪元令牌。
     while not _shutdown.is_set():
         try:
-            code, _ = _request("POST", f"/api/workers/{WORKER_ID}/register")
+            code, body = _request("POST", f"/api/workers/{WORKER_ID}/register")
             if code == 200:
+                _epoch = str(body.get("epoch") or "")
                 break
         except Exception as exc:
             print(f"[{WORKER_ID}] waiting for web: {exc}", flush=True)
         _shutdown.wait(POLL_INTERVAL)
     if _shutdown.is_set():
         return 0
-    print(f"[{WORKER_ID}] registered with {WEB_URL}", flush=True)
+    print(f"[{WORKER_ID}] registered with {WEB_URL} epoch={_epoch[:8]}", flush=True)
 
     threading.Thread(target=_heartbeat_loop, daemon=True).start()
 
     while not _shutdown.is_set():
-        code, body = _request(
-            "POST", "/api/tasks/claim", {"worker_id": WORKER_ID}
-        )
+        try:
+            code, body = _request(
+                "POST", "/api/tasks/claim",
+                {"worker_id": WORKER_ID, "epoch": _epoch},
+                epoch=_epoch,
+            )
+        except Exception as exc:  # web 重启/短暂不可用：下轮再试，worker 不退出
+            print(f"[{WORKER_ID}] claim request failed: {exc}", flush=True)
+            _shutdown.wait(POLL_INTERVAL)
+            continue
         if code == 404:
+            _shutdown.wait(POLL_INTERVAL)
+            continue
+        if code == 409:
+            # 本进程纪元已被同名新注册取代（例如重复启动了同 id 进程）：
+            # 不再领单，避免干扰交接后的状态。
+            print(f"[{WORKER_ID}] claim rejected as stale incarnation: {body}",
+                  flush=True)
             _shutdown.wait(POLL_INTERVAL)
             continue
         if code != 200:
@@ -128,15 +182,11 @@ def run() -> int:
                 break
             continue
 
-        code, body = _request(
-            "POST",
-            f"/api/tasks/{task['id']}/finish",
-            {"worker_id": WORKER_ID, "artifact": artifact},
-        )
-        if code == 200:
+        if report_finish(task["id"], artifact):
             print(f"[{WORKER_ID}] published {artifact}", flush=True)
         else:
-            print(f"[{WORKER_ID}] publish failed {code}: {body}", flush=True)
+            print(f"[{WORKER_ID}] publish ultimately failed for {task['id']}",
+                  flush=True)
 
     print(f"[{WORKER_ID}] stopped", flush=True)
     return 0

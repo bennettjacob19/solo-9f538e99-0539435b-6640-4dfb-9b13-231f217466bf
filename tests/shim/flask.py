@@ -218,19 +218,44 @@ class _Environment:
 
 # ------------------------------------------------------------ 请求/响应
 
+class _Headers:
+    """最小 HTTP 头映射：大小写不敏感的 get，覆盖 WSGI HTTP_* 环境变量。"""
+
+    def __init__(self, environ):
+        self._values = {}
+        for key, value in environ.items():
+            if key.startswith("HTTP_"):
+                name = key[5:].replace("_", "-").upper()
+                self._values[name] = value
+
+    def get(self, key, default=None):
+        if key is None:
+            return default
+        return self._values.get(str(key).upper(), default)
+
+    def __contains__(self, key):
+        return str(key).upper() in self._values
+
+
 class _Request:
     def __init__(self, environ):
         self.environ = environ
         self.method = environ["REQUEST_METHOD"]
         self.path = environ["PATH_INFO"]
         self.endpoint = None
+        self.headers = _Headers(environ)
         length = int(environ.get("CONTENT_LENGTH") or 0)
         self._raw = environ["wsgi.input"].read(length) if length else b""
         parsed = urllib.parse.parse_qs(self._raw.decode())
         self.form = {k: v[0] for k, v in parsed.items()}
 
-    def get_json(self, force=False):
-        return _json.loads(self._raw.decode())
+    def get_json(self, force=False, silent=False):
+        try:
+            return _json.loads(self._raw.decode())
+        except (ValueError, UnicodeDecodeError):
+            if silent:
+                return None
+            raise
 
 
 class _RequestProxy:
@@ -317,14 +342,15 @@ class Flask:
         with open(os.path.join(self._find_template_dir(), name), encoding="utf-8") as f:
             return _Template(f.read(), self.jinja_env.globals).render(**ctx)
 
-    def run(self, host="127.0.0.1", port=5000):
+    def run(self, host="127.0.0.1", port=5000, **kwargs):
         import socketserver
 
         class ThreadingWSGIServer(socketserver.ThreadingMixIn,
                                  wsgiref.simple_server.WSGIServer):
             daemon_threads = True
 
-        # make_server 负责完整初始化（含 self.application），再换多线程类
+        # 垫片始终使用多线程服务器；忽略 threaded/debug 等真 Flask 选项
+        # （app 代码可按真实 Flask 的写法传 threaded=True）。
         server = wsgiref.simple_server.make_server(
             host, port, self.wsgi_app,
             server_class=ThreadingWSGIServer,
@@ -341,7 +367,29 @@ class Flask:
             for fn in self._before:
                 fn()
             result = handler(**kwargs)
-            resp = result if isinstance(result, _Response) else _Response(result)
+            # 兼容 Flask 的 (response, status) / (response, status, headers)
+            # 元组返回；jsonify/Response 本身是 _Response。
+            extra_headers = None
+            if isinstance(result, tuple):
+                body = result[0]
+                if len(result) > 1 and result[1] is not None:
+                    forced_status = int(result[1])
+                else:
+                    forced_status = None
+                if len(result) > 2 and result[2]:
+                    extra_headers = result[2]
+                if isinstance(body, _Response):
+                    resp = body
+                    if forced_status is not None:
+                        resp.status = forced_status
+                    if extra_headers:
+                        resp.headers.update(extra_headers)
+                else:
+                    resp = _Response(
+                        body, status=forced_status or 200, headers=extra_headers
+                    )
+            else:
+                resp = result if isinstance(result, _Response) else _Response(result)
         except _Response as r:
             resp = r
         except Exception as exc:
